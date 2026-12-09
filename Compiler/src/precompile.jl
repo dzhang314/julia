@@ -496,6 +496,115 @@ function collect_and_infer_code(worlds::Vector{UInt}; trim::Bool, compile_all::B
 end
 
 """
+    Compiler.ForeignCallID
+
+The [ID](@ref foreign-call-id) `(owner, k)` of a `ccall`, `cglobal` or `llvmcall` of a
+symbol in an image's native code.
+"""
+struct ForeignCallID
+    owner::Union{Method,MethodInstance}
+    k::Int
+end
+
+# The CodeInfos of the code compiled into the image
+function image_srcs(code::ImageCode)
+    srcs = CodeInfo[]
+    codeinfos = code.codeinfos
+    for i = 1:length(codeinfos)
+        ci = codeinfos[i]
+        ci isa CodeInstance || continue # an svec for a ccallable
+        code.package_image && ci_from_image(ci) && continue # not compiled into this image
+        push!(srcs, codeinfos[i + 1]::CodeInfo)
+    end
+    return srcs
+end
+
+# The ID of a statement that references a symbol, or `nothing` if it has none
+function foreign_call_id(@nospecialize(x))
+    foreignsymbol_kind(x) === nothing && return nothing
+    id = foreignsymbol_id(x::Expr)
+    return id === nothing ? nothing : ForeignCallID(id...)
+end
+
+"""
+    Compiler.JuliaRuntimeLibrary(name::Symbol)
+
+The lookup Julia uses when a `ccall` or `cglobal` omits the library. The `name` is
+a runtime library (`:libjulia_internal` or `:libjulia`) or else `:executable` or
+`:default` (similar to RTLD_DEFAULT).
+"""
+struct JuliaRuntimeLibrary
+    name::Symbol # :libjulia / :libjulia_internal / :executable / :default
+end
+
+"""
+    Compiler.ForeignCallInfo(kind, symbol, library)
+
+What is known at build time about the symbol of a foreign call, before any redirect.
+A part that differs between the statements with the same
+[ID](@ref foreign-call-id) is `nothing`.
+
+- `kind`: `:ccall`, `:cglobal` or `:llvmcall`.
+- `symbol`: the symbol name, or `nothing` if it is only known at runtime. For an `llvmcall`,
+  the LLVM intrinsic or, without its `extern` prefix, the function for the system linker.
+- `library`: the library as written, with a name as a `String`; a
+  [`Compiler.JuliaRuntimeLibrary`](@ref) if it is omitted; or `nothing` if it is only known
+  at runtime. An `llvmcall` has no library, so it is `nothing`.
+"""
+struct ForeignCallInfo
+    kind::Symbol
+    symbol::Union{Symbol,Nothing}
+    library::Any
+end
+
+"""
+    Compiler.foreign_calls(code::ImageCode) -> Vector{Pair{Compiler.ForeignCallID,Compiler.ForeignCallInfo}}
+
+List the `ccall`s, `cglobal`s and `llvmcall`s of a symbol in the image's native code that
+have an ID, each with a [`Compiler.ForeignCallInfo`](@ref).
+"""
+function foreign_calls(code::ImageCode)
+    calls = Pair{ForeignCallID,ForeignCallInfo}[]
+    index = IdDict{ForeignCallID,Int}()
+    for src in image_srcs(code), x in src.code
+        id = foreign_call_id(x)
+        id === nothing && continue
+        info = foreign_symbol_info(src, x::Expr)
+        i = get!(index, id, length(calls) + 1)
+        if i > length(calls)
+            push!(calls, id => info)
+        else # a part that differs between the statements with the ID is `nothing`
+            prev = calls[i].second
+            calls[i] = id => ForeignCallInfo(prev.kind,
+                prev.symbol === info.symbol ? prev.symbol : nothing,
+                prev.library === info.library ? prev.library : nothing)
+        end
+    end
+    return calls
+end
+
+function foreign_symbol_info(src::CodeInfo, x::Expr)
+    kind = foreignsymbol_kind(x)::Symbol
+    types = foreignsymbol_type(x.args[1], src)
+    symbol = foreignsymbol_const_symbol(types)
+    if kind === :llvmcall # the name LLVM links, with no library
+        symbol === nothing || (symbol = Symbol(chopprefix(String(symbol), "extern ")))
+        return ForeignCallInfo(kind, symbol, nothing)
+    end
+    library_type = types === nothing ? nothing : types[2]
+    if library_type === nothing
+        name = symbol === nothing ? :default : ccall(:jl_foreignsymbol_library, Any, (Any,), symbol)::Symbol
+        library = JuliaRuntimeLibrary(name)
+    elseif library_type isa Const
+        library = library_type.val
+        library isa Symbol && (library = String(library))
+    else
+        library = nothing
+    end
+    return ForeignCallInfo(kind, symbol, library)
+end
+
+"""
     Compiler.NativeCode
 
 The native code of an image, from [`Compiler.create_native`](@ref).

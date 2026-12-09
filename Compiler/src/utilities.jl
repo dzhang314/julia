@@ -405,6 +405,35 @@ end
     return (s::Argument).n
 end
 
+###################
+# foreign symbols #
+###################
+
+# The ID `(owner, k)` of a `foreigncall` or `foreignglobal`, or `nothing` if it has none
+function foreignsymbol_id(stmt::Expr)
+    meta = stmt.head === :foreigncall ? (stmt.args[5]::QuoteNode).value :
+           length(stmt.args) == 2 ? (stmt.args[2]::QuoteNode).value : nothing
+    meta isa SimpleVector || return nothing
+    return (meta[1]::Union{Method,MethodInstance}, meta[2]::Int)
+end
+
+# Whether a foreigncall is an `llvmcall`, which names an LLVM intrinsic or function
+function is_llvmcall(x::Expr)
+    cconv = x.args[5]
+    cconv isa QuoteNode || return false
+    cc = cconv.value
+    cc isa SimpleVector && (cc = cc[3]) # svec(owner, k, convention)
+    cc isa Tuple && (cc = first(cc)) # (cconv, effects, gc_safe[, cancel_guard])
+    return cc === :llvmcall
+end
+
+# `:ccall`, `:cglobal` or `:llvmcall` for a statement that references a symbol, or `nothing`
+function foreignsymbol_kind(@nospecialize(stmt))
+    isexpr(stmt, :foreigncall) && isexpr(stmt.args[1], :tuple) && return is_llvmcall(stmt) ? :llvmcall : :ccall
+    isexpr(stmt, :foreignglobal) && isexpr(stmt.args[1], :tuple) && return :cglobal
+    return nothing
+end
+
 ###########
 # options #
 ###########

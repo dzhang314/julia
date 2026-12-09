@@ -2295,6 +2295,15 @@ function foreignsymbol_type(@nospecialize(spec), ci::CodeInfo)
     return (foreignsymbol_eltype(spec.args[1], ci), library_type)
 end
 
+# The symbol of a foreignsymbol spec with types `types` (see `foreignsymbol_type`), or
+# `nothing` unless it is a constant
+function foreignsymbol_const_symbol(@nospecialize(types))
+    types === nothing && return nothing # a function pointer
+    symbol_type = types[1]
+    symbol_type isa Const && symbol_type.val isa Union{Symbol,String} || return nothing
+    return Symbol(symbol_type.val)
+end
+
 # Returns the type of library that a foreigncall / foreignglobal spec (aka foreignsymbol)
 # makes the runtime `dlopen(lib)` on first use, or `nothing` if no such call is made
 function foreign_library_type(@nospecialize(spec), ci::CodeInfo)
