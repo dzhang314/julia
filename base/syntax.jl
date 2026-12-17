@@ -1000,9 +1000,9 @@ function _collapse_expr_hygiene(slmap, sc, st, qdepth)
                 up = var"#self#"(slmap, sl.escaped::ScopeLayer).layer
                 slmap[sl] = SyntaxContext(sl, nothing, FLISP_EDITION, false)
             end
-            get!(slmap, base_layer(arg2)) do
-                SyntaxContext(base_layer(sc), arg2.unexpanded, FLISP_EDITION, false)
-            end
+            b = base_layer(arg2)
+            haskey(slmap, b) || (slmap[b] =
+                SyntaxContext(base_layer(sc), arg2.unexpanded, FLISP_EDITION, false))
             _get_sc!(slmap, arg2.layer::ScopeLayer)
         end
         _collapse_expr_hygiene(slmap, hyg_sc, st[1], qdepth)
