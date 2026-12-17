@@ -917,7 +917,9 @@ end
 function _expand_expr_hygiene(sc, sc_up, st::Syntax, qdepth)
     h = head(st)
     @assert sc_up === st.context || qdepth < 1 "quote with inconsistent context? $st $sc_up"
-    @assert qdepth > 0 || (h !== :escape && h !== :var"hygienic-scope")
+    @assert qdepth > 0 || (h !== :var"hygienic-scope" && h !== :escapee)
+    qdepth == 0 && h === :escape && @assert is_base_layer(st.context)
+
     qdepth += (h === :inert ? INERT_DEPTH : h === :quote ? 1 : h === :$ ? -1 : 0)
     sc === sc_up === st.context &&
         return mapchildren(x->_expand_expr_hygiene(sc, sc_up, x, qdepth), st)
@@ -956,10 +958,11 @@ step gives `Syntax` users different options for calling old macros.
 Note that (hygienic-scope st sc::SyntaxContext lno) is used, which flisp
 lowering will not handle.
 """
-expand_expr_hygiene(st::Syntax) =
-    _expand_expr_hygiene(st.context, st.context, st, 0)
+function expand_expr_hygiene(st::Syntax, base::SyntaxContext=st.context)
+    _expand_expr_hygiene(base, base, st, 0)
+end
 
-function _collapse_expr_hygiene(escmap, sc, st, qdepth)
+function _collapse_expr_hygiene(slmap, sc, st, qdepth)
     h = head(st)
     qdepth += (h === :inert ? INERT_DEPTH : h === :quote ? 1 : h === :$ ? -1 : 0)
     if h === :escape && qdepth <= 0
@@ -969,30 +972,45 @@ function _collapse_expr_hygiene(escmap, sc, st, qdepth)
         elseif sc.edition > FLISP_EDITION
             throw(SyntaxError(st, "`escape` cannot be used in edition >1.14"))
         end
-        esc_sc = get!(escmap, sc) do; escape_layer(sc, false); end
-        _collapse_expr_hygiene(escmap, esc_sc, st[1], qdepth)
+        esc_sc = get!(slmap, sc.layer.escaped::ScopeLayer) do
+            escape_layer(sc, false)
+        end
+        _collapse_expr_hygiene(slmap, esc_sc, st[1], qdepth)
     elseif h === :var"hygienic-scope" && qdepth <= 0
         if !(2 <= numchildren(st) <= 3)
             throw(SyntaxError(st, "`hygienic-scope` requires 2-3 children"))
         elseif head(st[2]) !== :value || !(arg2 = st[2].value; arg2 isa Module ||
-                arg2 isa SyntaxContext)
+                arg2 isa SyntaxContext && arg2.layer isa ScopeLayer &&
+                arg2.layer.escaped isa ScopeLayer)
             throw(SyntaxError(st, "`hygienic-scope` arg 2: expected hygiene info"))
         elseif sc.edition > FLISP_EDITION
             throw(SyntaxError(st, "`hygienic-scope` cannot be used in edition >1.14"))
         end
         hyg_sc = if arg2 isa Module
-            # rules for this, e.g. no double-escape?
-            SyntaxContext(ScopeLayer(arg2, sc.layer), nothing, FLISP_EDITION, false)
+            sl = ScopeLayer(arg2, sc.layer)
+            slmap[sl] = SyntaxContext(sl, sc.unexpanded, FLISP_EDITION, false)
+        elseif (x = get(slmap, arg2.layer::ScopeLayer, nothing); x !== nothing)
+            x
+        elseif base_layer(sc) !== base_layer(arg2)
+            sl = ScopeLayer(arg2.layer.mod, sc.layer)
+            slmap[sl] = SyntaxContext(sl, sc.unexpanded, FLISP_EDITION, false)
         else
-            @assert escape_layer(arg2, false).layer == sc.layer
-            arg2
+            _get_sc!(slmap, sl) = let out = get(slmap, sl, nothing)
+                out === nothing || return out
+                up = var"#self#"(slmap, sl.escaped::ScopeLayer).layer
+                slmap[sl] = SyntaxContext(sl, nothing, FLISP_EDITION, false)
+            end
+            get!(slmap, base_layer(arg2)) do
+                SyntaxContext(base_layer(sc), arg2.unexpanded, FLISP_EDITION, false)
+            end
+            _get_sc!(slmap, arg2.layer::ScopeLayer)
         end
-        _collapse_expr_hygiene(escmap, hyg_sc, st[1], qdepth)
+        _collapse_expr_hygiene(slmap, hyg_sc, st[1], qdepth)
     elseif st.context === sc
-        mapchildren(x->_collapse_expr_hygiene(escmap, sc, x, qdepth), st)
+        mapchildren(x->_collapse_expr_hygiene(slmap, sc, x, qdepth), st)
     else
         @mknode(st; context=sc, children=is_leaf(st) ? nothing : map(
-            x->_collapse_expr_hygiene(escmap, sc, x, qdepth), children(st)))
+            x->_collapse_expr_hygiene(slmap, sc, x, qdepth), children(st)))
     end
 end
 """
@@ -1001,9 +1019,9 @@ that unresolved escapes (and anything within them) are left for later expansion.
 """
 function collapse_expr_hygiene(st::Syntax)
     @assert find_mixed_context(st, st.context) == nothing st
-    escmap = Dict{SyntaxContext, SyntaxContext}()
-    escmap[st.context] = escape_layer(st.context, false)
-    _collapse_expr_hygiene(escmap, st.context, st, 0)
+    slmap = Dict{ScopeLayer, SyntaxContext}()
+    slmap[st.context.layer] = st.context
+    _collapse_expr_hygiene(slmap, st.context, st, 0)
 end
 
 #-------------------------------------------------------------------------------

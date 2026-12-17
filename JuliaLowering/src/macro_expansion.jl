@@ -117,15 +117,15 @@ function expand_syntaxquote(ctx, st)
 end
 
 struct MacroExpansionError <: Exception
-    context::Union{Nothing,MacroContext}
+    macrocall::Union{Nothing,Syntax}
     ex::SyntaxTree
     msg::String
     "Error that occurred inside the macro function call (`nothing` if no inner exception)"
     err
     MacroExpansionError(
-        context::Union{Nothing,MacroContext}, ex::SyntaxTree, msg::AbstractString,
+        macrocall::Union{Nothing,Syntax}, ex::Syntax, msg::AbstractString,
         @nospecialize err = nothing
-    ) = new(context, ex, msg, err)
+    ) = new(macrocall, ex, msg, err)
 end
 
 function MacroExpansionError(ex::SyntaxTree, msg::AbstractString)
@@ -134,16 +134,16 @@ end
 
 function Base.showerror(io::IO, exc::MacroExpansionError)
     print(io, "MacroExpansionError")
-    ctx = exc.context
+    ctx = exc.macrocall
     if !isnothing(ctx)
         # Use `Expr` formatting to pretty print the macro name for now -
         # there's quite a lot of special cases. We could alternatively consider
         # calling sourcetext() though that won't work well if it's a
         # synthetically-generated macro name path.
         macname_str = string(Expr(
-            :macrocall, syntax_to_expr(ctx.macrocall[1], nothing), nothing))
+            :macrocall, syntax_to_expr(ctx[1], nothing), nothing))
         print(io, " while expanding ", macname_str,
-              " in module ", syntax_module(ctx.macrocall))
+              " in module ", syntax_module(ctx))
     end
     print(io, ":\n")
     src = sourceref(exc.ex)
@@ -185,7 +185,7 @@ end
 # it from the correct module in ctx.world.  Otherwise, we need to eval arbitrary
 # code (which, TODO: does not use the correct world age, and it isn't clear the
 # language is meant to support this).
-function eval_macro_name(ctx, mctx::MacroContext, st0::SyntaxTree)
+function eval_macro_name(ctx, macrocall::SyntaxTree, st0::SyntaxTree)
     st = expand_forms_1(ctx, st0)
     try
         ed = _eval_dot(ctx.world, st)
@@ -204,7 +204,7 @@ function eval_macro_name(ctx, mctx::MacroContext, st0::SyntaxTree)
             ccall(:jl_toplevel_eval, Any, (Any, Any), mod, expr_form)
         end
     catch err
-        rethrow(MacroExpansionError(mctx, st, "Macro not found", err))
+        rethrow(MacroExpansionError(macrocall, st, "Macro not found", err))
     end
 end
 
@@ -212,41 +212,43 @@ function expand_macro(ctx::MacroExpansionContext, st::SyntaxTree)
     @jl_assert head(st) === :macrocall st
     numchildren(st) >= 1 ||
         throw(LoweringError(st, "`macrocall` requires a macro name"))
-    mctx = MacroContext(st)
-    f = eval_macro_name(ctx, mctx, st[1])
+    f = eval_macro_name(ctx, st, st[1])
     raw_args = st[2:end]
     new_m, old_m, any_new_m = nothing, nothing, false
-    new_args = Any[mctx, raw_args...]
-    new_m = macro_method(f, Tuple{typeof.(new_args)...}, ctx.world, st)
+    method = new_m = macro_method(
+        f, Tuple{MacroContext, typeof.(raw_args)...}, ctx.world, st)
     if new_m === nothing
         old_args = Any[first_linenode(st), base_layer(ctx.syntax_context).mod]
         for a in expand_expr_hygiene(_ensure_edition(st, JL_OLD_EDITION))[2:end]
             push!(old_args, syntax_to_expr(a, nothing))
         end
-        old_m = macro_method(f, Tuple{Core.Typeof.(old_args)...}, ctx.world, st)
+        method = old_m = macro_method(
+            f, Tuple{Core.Typeof.(old_args)...}, ctx.world, st)
         if old_m === nothing
             any_new_m = nothing !== macro_method(
-                f, Tuple{typeof(mctx), Vararg{Syntax}}, ctx.world, st)
+                f, Tuple{MacroContext, Vararg{Syntax}}, ctx.world, st)
         end
     end
-    margs = new_m !== nothing || (old_m === nothing && any_new_m) ? new_args : old_args
+    new_macro = new_m !== nothing || (old_m === nothing && any_new_m)
+    sl2 = method isa Method ? ScopeLayer(method.module, st.context.layer) :
+        ScopeLayer(JuliaLowering, st.context.layer)
+    # todo: Core.get_edition(new_m.module)
+    sc2 = SyntaxContext(sl2, st, new_macro ? JL_NEW_EDITION : JL_OLD_EDITION, false)
+    mctx = MacroContext(st)
+    margs = new_macro ? Any[mctx, raw_args...] : old_args
     expanded = try
         _invoke_in_world(ctx.world, __script_entry_macro, f, margs...)
     catch exc
-        rethrow(MacroExpansionError(mctx, st, "Error expanding macro", exc))
+        rethrow(MacroExpansionError(st, st, "Error expanding macro", exc))
     end
 
-    if new_m isa Method
+    if new_macro
         expanded isa Syntax || throw(LoweringError(st, """expected `Syntax` from macro defined with edition >1.14. Either change this macro to return `Syntax`, or ensure its definition uses an older edition."""))
-        # todo: Core.get_edition(new_m.module)
-        sc2 = SyntaxContext(ScopeLayer(new_m.module, st.context.layer),
-                            st, JL_NEW_EDITION, false)
         st_out = apply_expansion_layer(ctx, expanded, sc2, true, 0, 0)
         ctx.recursive && (st_out = expand_forms_1(ctx, st_out))
     else
-        sc2 = SyntaxContext(ScopeLayer((old_m::Method).module, st.context.layer),
-                            st, JL_OLD_EDITION, false)
-        st_out = collapse_expr_hygiene(expr_to_syntax(expanded, first_linenode(st), sc2))
+        st_out = collapse_expr_hygiene(
+            expr_to_syntax(expanded, first_linenode(st), sc2))
         ctx.recursive && (st_out = expand_forms_1(ctx, st_out))
         _note_32026_hack!(st_out, sc2)
     end

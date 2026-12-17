@@ -207,7 +207,12 @@ julia> macroexpand(M, :(@m2()), recursive=false)
     The `legacyscope` keyword argument requires at least Julia 1.13.
 """
 function macroexpand(m::Module, @nospecialize(x); recursive=true, legacyscope=true)
-    ccall(:jl_macroexpand, Any, (Any, Any, Cint, Cint, Cint), x, m, recursive, false, legacyscope)
+    if legacyscope
+        ccall(:jl_fl_macroexpand, Any, (Any, Any, Csize_t, Cint, Cint, Cint),
+              x, m, get_world_counter(), recursive, false, true)
+    else
+        Core._macroexpand(m, x, get_world_counter(), recursive)
+    end
 end
 
 """
@@ -230,7 +235,8 @@ for in-place expansion as it can be called separately if needed.
     This function requires at least Julia 1.13.
 """
 function macroexpand!(m::Module, @nospecialize(x); recursive=true, legacyscope=false)
-    ccall(:jl_macroexpand, Any, (Any, Any, Cint, Cint, Cint), x, m, recursive, true, legacyscope)
+    ccall(:jl_fl_macroexpand, Any, (Any, Any, Csize_t, Cint, Cint, Cint),
+          x, m, get_world_counter(), recursive, true, legacyscope)
 end
 
 """
