@@ -540,8 +540,8 @@ end
 """
     Compiler.ForeignCallInfo(kind, symbol, library)
 
-What is known at build time about the symbol of a foreign call, before any redirect.
-A part that differs between the statements with the same
+What is known at build time about the symbol of a foreign call, before any redirect by a
+[`Compiler.LinkPolicy`](@ref). A part that differs between the statements with the same
 [ID](@ref foreign-call-id) is `nothing`.
 
 - `kind`: `:ccall`, `:cglobal` or `:llvmcall`.
@@ -605,6 +605,28 @@ function foreign_symbol_info(src::CodeInfo, x::Expr)
 end
 
 """
+    Compiler.LinkPolicy(mode::Symbol, symbol::Union{Symbol,Nothing} = nothing)
+
+Choose how to resolve the symbol of a [`Compiler.ForeignCallID`](@ref). Use `:lazy` for
+lookup on first use, `:dynamic` to link against a shared library, or `:static` to link
+against a static library. For `:dynamic` and `:static`, pass `symbol` to redirect the
+foreign call to another symbol in the same library.
+"""
+struct LinkPolicy
+    mode::Symbol
+    symbol::Union{Symbol,Nothing}
+    function LinkPolicy(mode::Symbol, symbol::Union{Symbol,Nothing} = nothing)
+        if !(mode === :lazy || mode === :dynamic || mode === :static)
+            throw(ArgumentError("link mode must be `:lazy`, `:dynamic` or `:static`, not $(Base.repr(mode))"))
+        end
+        if mode === :lazy && symbol !== nothing
+            throw(ArgumentError("a `:lazy` link cannot redirect the symbol, to `$symbol`"))
+        end
+        return new(mode, symbol)
+    end
+end
+
+"""
     Compiler.NativeCode
 
 The native code of an image, from [`Compiler.create_native`](@ref).
@@ -630,16 +652,68 @@ function free_native(native::NativeCode)
     return nothing
 end
 
+# Return the name to pass to the system linker, or `nothing` for a lazy lookup.
+function foreign_link_symbol(infos::IdDict{ForeignCallID,ForeignCallInfo}, id::ForeignCallID,
+                             policy::LinkPolicy)
+    info = get(infos, id, nothing)
+    info === nothing && throw(ArgumentError("not a foreign call of the code: $(Base.repr(id))"))
+    if info.kind === :llvmcall
+        throw(ArgumentError("`link_policy` cannot link $(Base.repr(id)): an `llvmcall` is linked by LLVM"))
+    end
+    symbol = info.symbol
+    policy.mode === :lazy && return nothing
+    policy.symbol !== nothing && return policy.symbol
+    if symbol === nothing
+        throw(ArgumentError("`link_policy` requires a redirect for $(Base.repr(id)) because its symbol is only known at runtime"))
+    end
+    return symbol
+end
+
+# Build the table for jl_create_native, keyed by ID (owner, k). Foreign calls
+# missing from it are looked up at runtime.
+function foreign_link_table(code::ImageCode, link_policy::Vector{Pair{ForeignCallID,LinkPolicy}})
+    table = Any[]
+    isempty(link_policy) && return table
+    infos = IdDict{ForeignCallID,ForeignCallInfo}(foreign_calls(code))
+    seen = IdSet{ForeignCallID}()
+    modes = IdDict{Symbol,Symbol}()
+    for (id, policy) in link_policy
+        # Count explicit `:lazy` policies when checking for duplicates.
+        if in!(id, seen)
+            throw(ArgumentError("`link_policy` has the same foreign call twice: $(Base.repr(id))"))
+        end
+        symbol = foreign_link_symbol(infos, id, policy)
+        symbol === nothing && continue
+
+        # Check the mode after redirects: two names may redirect to the same symbol.
+        mode = get!(modes, symbol, policy.mode)
+        if mode !== policy.mode
+            throw(ArgumentError("`link_policy` links `$symbol` both `:$mode` and `:$(policy.mode)`"))
+        end
+        push!(table, Core.svec(id.owner, id.k, symbol, mode))
+    end
+    return table
+end
+
 """
-    Compiler.create_native(code::ImageCode; use_method_roots = true) -> NativeCode
+    Compiler.create_native(code::ImageCode; use_method_roots = true,
+                           link_policy = Pair{ForeignCallID,LinkPolicy}[]) -> NativeCode
 
 Generate the native code for `code`. With `use_method_roots=false`, the code will not embed
 references to any existing objects in the method roots tables. This allows the tables to be
 safely dropped / stripped downstream (by `strip_ir`).
+
+`link_policy` pairs IDs from [`Compiler.foreign_calls(code)`](@ref Compiler.foreign_calls)
+with a [`Compiler.LinkPolicy`](@ref). Each ID may appear at most once, and not for an
+`llvmcall`, which LLVM links. Unlisted foreign calls default to `:lazy`. Native linking
+requires a constant symbol or a redirect. The library may be unknown. After redirects,
+all foreign calls of the same symbol must agree on `:dynamic` or `:static`.
 """
-function create_native(code::ImageCode; use_method_roots::Bool = true)
-    ptr = ccall(:jl_create_native, Ptr{Cvoid}, (Any, Cint, Cint), code.codeinfos, code.package_image,
-                use_method_roots)
+function create_native(code::ImageCode; use_method_roots::Bool = true,
+                       link_policy::Vector{Pair{ForeignCallID,LinkPolicy}} =
+                           Pair{ForeignCallID,LinkPolicy}[])
+    ptr = ccall(:jl_create_native, Ptr{Cvoid}, (Any, Cint, Cint, Any), code.codeinfos, code.package_image,
+                use_method_roots, foreign_link_table(code, link_policy))
     return NativeCode(ptr, use_method_roots)
 end
 

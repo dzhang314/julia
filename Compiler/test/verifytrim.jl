@@ -347,4 +347,26 @@ let infos = typeinf_ext_toplevel(Any[Core.svec(Cint, Tuple{typeof(record_bundled
     # an llvmcall is listed with the name LLVM links, and no library
     @test info(record_llvmcall) === Compiler.ForeignCallInfo(:llvmcall, Symbol("llvm.ctpop.i64"), nothing)
     @test info(record_extern) === Compiler.ForeignCallInfo(:llvmcall, :trim_record_e, nothing)
+    invalid = Compiler.ForeignCallID(f[1].owner, 10^6)
+
+    # Check link policies before emitting any native code.
+    LinkPolicy = Compiler.LinkPolicy
+    links(policy) = Compiler.foreign_link_table(code, policy)
+    dynamic = LinkPolicy(:dynamic)
+    v = only(ids_of(:trim_record_v))
+    redirect = LinkPolicy(:static, :trim_record_f)
+    runtime_name = only(ids_in(trim_ccall_loose_name))
+    lazy = LinkPolicy(:lazy)
+    @test isempty(links([runtime_name => lazy]))
+    for policy in (lazy, redirect, dynamic)
+        @test_throws ArgumentError "not a foreign call" links([invalid => policy])
+    end
+    @test_throws ArgumentError "same foreign call twice" links([f[1] => dynamic, f[1] => LinkPolicy(:static)])
+    for g in (record_llvmcall, record_extern), policy in (lazy, dynamic)
+        @test_throws ArgumentError "linked by LLVM" links([only(ids_in(g)) => policy])
+    end
+    @test_throws ArgumentError "both `:dynamic` and `:static`" links([f[1] => dynamic, v => redirect])
+    @test_throws ArgumentError "symbol is only known at runtime" links([runtime_name => dynamic])
+    @test_throws ArgumentError "link mode must be" LinkPolicy(:eager)
+    @test_throws ArgumentError "cannot redirect" LinkPolicy(:lazy, :trim_record_g)
 end
